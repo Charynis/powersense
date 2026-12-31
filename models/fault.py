@@ -15,17 +15,19 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
+from engine import pf_low_limit
+
 logger = logging.getLogger("powersense.fault")
 
-NOMINAL_VOLTAGE = 230.0
+# Used only when the derived row carries no machine config.
+DEFAULT_NOMINAL_VOLTAGE = 230.0
 
 # --- thresholds ------------------------------------------------------------
 OVERLOAD_LOAD_FACTOR = 115.0
 THERMAL_STRESS_LIMIT = 130.0
-VOLTAGE_SAG_LIMIT = NOMINAL_VOLTAGE * 0.90      # 207 V
-VOLTAGE_SWELL_LIMIT = NOMINAL_VOLTAGE * 1.10    # 253 V
+VOLTAGE_SAG_RATIO = 0.90                        # of the machine's nominal voltage
+VOLTAGE_SWELL_RATIO = 1.10
 FLUCTUATION_STABILITY = 0.80
-PF_LOW_LIMIT = 0.70
 BEARING_STABILITY = 0.75
 BEARING_MIN_LOAD = 30.0
 BEARING_CV = 0.15
@@ -36,6 +38,7 @@ TOOL_WEAR_LOAD = 105.0
 TOOL_WEAR_STABILITY = 0.85
 TOOL_WEAR_PF = 0.80
 IDLE_WASTE_SECONDS = 600.0                      # 10 minutes
+NO_SIGNAL_CONFIRM_READINGS = 3                  # one lost sample is only a glitch
 ANOMALY_SCORE_THRESHOLD = 1.0                   # normalised; 2x => 2.0
 
 SEVERITY_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
@@ -115,6 +118,36 @@ def classify_fault(
     history_len = int(_f(derived.get("_history_len")))
 
     anomaly_score = _f(anomaly_score)
+
+    config = derived.get("_config") or {}
+    nominal_voltage = _f(config.get("nominal_voltage"))
+    if nominal_voltage <= 0.0:
+        nominal_voltage = DEFAULT_NOMINAL_VOLTAGE
+    voltage_sag_limit = nominal_voltage * VOLTAGE_SAG_RATIO
+    voltage_swell_limit = nominal_voltage * VOLTAGE_SWELL_RATIO
+    pf_limit = pf_low_limit(_f(config.get("rated_pf")))
+
+    # Checked before everything else: without a voltage none of the other
+    # values mean anything, so the machine's condition is unknown, not normal.
+    if voltage <= 0.0:
+        streak = int(_f(derived.get("_dropout_streak"), 1.0))
+        confirmed = streak >= NO_SIGNAL_CONFIRM_READINGS
+        return {
+            "fault_type": "NO_SIGNAL",
+            "severity": "medium" if confirmed else "none",
+            "confidence": 0.95 if confirmed else 0.5,
+            "evidence": [
+                f"The meter reported no voltage in the last {streak} reading(s), "
+                "so the machine's condition is unknown."
+            ],
+            "action": "Check that the mains supply is on, then the energy meter "
+            "and its wiring." if confirmed else "Waiting for the next readings.",
+            "urgency": "monitor",
+            "all_faults": [],
+            "device_id": device_id,
+            "anomaly_score": round(anomaly_score, 4),
+        }
+
     idle_seconds = _track_idle(device_id, machine_state)
 
     # A machine that is switched off cannot have a mechanical fault. Report
@@ -125,7 +158,7 @@ def classify_fault(
             "severity": "none",
             "confidence": 0.99,
             "evidence": [
-                f"Machine is off (active power {active_power:.1f} W < 10 W)."
+                f"Machine is off (active power {active_power:.1f} W)."
             ],
             "action": "Continue normal operation",
             "urgency": "none",
@@ -189,14 +222,14 @@ def classify_fault(
         )
 
     # 3. VOLTAGE_SAG --------------------------------------------------------
-    if 0.0 < voltage < VOLTAGE_SAG_LIMIT:
+    if voltage < voltage_sag_limit:
         add(
             "VOLTAGE_SAG",
             "high",
             0.94,
             [
                 f"Supply voltage {voltage:.1f} V is below the "
-                f"{VOLTAGE_SAG_LIMIT:.0f} V sag limit (-10% of nominal).",
+                f"{voltage_sag_limit:.0f} V sag limit (-10% of nominal).",
                 "Under-voltage raises current draw for the same mechanical "
                 "load and overheats the windings.",
             ],
@@ -206,14 +239,14 @@ def classify_fault(
         )
 
     # 4. VOLTAGE_SWELL ------------------------------------------------------
-    if voltage > VOLTAGE_SWELL_LIMIT:
+    if voltage > voltage_swell_limit:
         add(
             "VOLTAGE_SWELL",
             "high",
             0.94,
             [
                 f"Supply voltage {voltage:.1f} V is above the "
-                f"{VOLTAGE_SWELL_LIMIT:.0f} V swell limit (+10% of nominal).",
+                f"{voltage_swell_limit:.0f} V swell limit (+10% of nominal).",
                 "Over-voltage stresses insulation and saturates the motor core.",
             ],
             "Check the transformer tap setting and the upstream regulator. "
@@ -239,14 +272,14 @@ def classify_fault(
         )
 
     # 6. POWER_FACTOR_LOW ---------------------------------------------------
-    if power_factor < PF_LOW_LIMIT:
+    if power_factor < pf_limit:
         add(
             "POWER_FACTOR_LOW",
             "medium",
             0.92,
             [
                 f"Power factor {power_factor:.2f} is below the "
-                f"{PF_LOW_LIMIT:.2f} limit.",
+                f"{pf_limit:.2f} limit for this machine.",
                 f"Reactive power {_f(derived.get('reactive_power')):.0f} VAR is "
                 "being drawn without doing useful work.",
                 f"Estimated monthly tariff impact: Rs "

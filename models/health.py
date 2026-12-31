@@ -9,9 +9,8 @@ extrapolate to the end-of-life threshold, and convert to days.
 
 import logging
 import math
-from collections import deque
 from datetime import datetime, timedelta, timezone
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -29,11 +28,17 @@ except Exception as exc:  # pragma: no cover - sklearn is a hard requirement
 # Health score at which the motor is considered to need replacement/overhaul.
 END_OF_LIFE_SCORE = 40.0
 
-# Minimum history before a trend may be extrapolated.
+# Minimum evidence before a trend may be extrapolated. Wear shows over weeks; a
+# dip within a few hours is a load or supply change. MIN_R2 rejects a slope that
+# is only noise.
 MIN_POINTS_FOR_RUL = 10
+MIN_SPAN_DAYS_FOR_RUL = 7.0
+MIN_R2_FOR_RUL = 0.3
 
-# How much history to keep per device (6h job cadence -> ~250 days).
-HISTORY_MAXLEN = 1000
+# History is kept as hourly averages, so the number of samples per hour does not
+# decide how far back it reaches. 90 days per device.
+BUCKET_SECONDS = 3600
+MAX_BUCKETS = 90 * 24
 
 # RUL is clipped into a believable range; a flat trend is "no degradation".
 MAX_RUL_DAYS = 3650.0
@@ -72,8 +77,10 @@ class MotorHealthModel:
     """Health score, trend tracking and RUL prediction for many devices."""
 
     def __init__(self) -> None:
-        # device_id -> deque of (epoch_seconds, health_score)
-        self._history: Dict[str, Deque[Tuple[float, float]]] = {}
+        # device_id -> {hour number: (sum of scores, count, newest epoch seconds)}
+        self._history: Dict[str, Dict[int, Tuple[float, int, float]]] = {}
+        # device_id -> (epoch_seconds, health_score) of the newest sample
+        self._latest: Dict[str, Tuple[float, float]] = {}
         self._last_rul: Dict[str, Dict[str, Any]] = {}
 
     # -- scoring ----------------------------------------------------------
@@ -151,44 +158,64 @@ class MotorHealthModel:
         }
 
     # -- trend ------------------------------------------------------------
+    @staticmethod
+    def is_trend_sample(row: Dict[str, Any]) -> bool:
+        """Only a running machine with a live meter says anything about wear.
+
+        A switched-off machine has a power factor of zero, which the score
+        formula would otherwise read as very poor health.
+        """
+        if row.get("motor_health_score") is None or row.get("machine_state") == "off":
+            return False
+        return "voltage" not in row or _f(row["voltage"]) > 0.0
+
+    def _add(self, device_id: str, ts: float, score: float) -> None:
+        buckets = self._history.setdefault(device_id, {})
+        hour = int(ts // BUCKET_SECONDS)
+        total, count, newest = buckets.get(hour, (0.0, 0, float("-inf")))
+        if ts <= newest:
+            return  # the engine re-reads the same row until a new one arrives
+        buckets[hour] = (total + score, count + 1, ts)
+        if ts >= self._latest.get(device_id, (float("-inf"), 0.0))[0]:
+            self._latest[device_id] = (ts, score)
+        while len(buckets) > MAX_BUCKETS:
+            del buckets[min(buckets)]
+
+    def _series(self, device_id: str) -> List[Tuple[float, float]]:
+        """Oldest-first (epoch seconds, hourly average score)."""
+        buckets = self._history.get(device_id, {})
+        return [
+            (newest, total / count)
+            for _, (total, count, newest) in sorted(buckets.items())
+        ]
+
     def update_trend(
         self,
         device_id: str,
         health_score: float,
-        timestamp: Optional[datetime] = None,
+        timestamp: Any = None,
     ) -> int:
-        """Append a health score to the device's in-memory trend history.
+        """Add one health score, stamped with the time of the reading.
 
-        Returns the number of points now held for that device.
+        Returns the number of hourly points now held for that device.
         """
-        score = _clamp(_f(health_score), 0.0, 100.0)
-        when = timestamp or datetime.now(timezone.utc)
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
-
-        series = self._history.setdefault(device_id, deque(maxlen=HISTORY_MAXLEN))
-        series.append((when.timestamp(), score))
-        return len(series)
+        self._add(device_id, self._parse_ts(timestamp), _clamp(_f(health_score), 0.0, 100.0))
+        return self.history_points(device_id)
 
     def seed_history(self, device_id: str, rows: List[Dict[str, Any]]) -> int:
-        """Load trend history from stored derived_values rows.
+        """Merge stored, oldest-first derived_values rows into the history.
 
-        Lets RUL work immediately after a Render restart (the in-memory trend
-        would otherwise be empty on every cold start).
+        Lets the trend survive a restart. Hours already held are kept, so
+        loading only the newest rows never shortens the history.
         """
-        series: Deque[Tuple[float, float]] = deque(maxlen=HISTORY_MAXLEN)
         for row in rows or []:
-            if not isinstance(row, dict):
-                continue
-            score = row.get("motor_health_score")
-            if score is None:
-                continue
-            ts = self._parse_ts(row.get("timestamp") or row.get("created_at"))
-            series.append((ts, _clamp(_f(score), 0.0, 100.0)))
-
-        if series:
-            self._history[device_id] = series
-        return len(series)
+            if isinstance(row, dict) and self.is_trend_sample(row):
+                self.update_trend(
+                    device_id,
+                    row["motor_health_score"],
+                    row.get("timestamp") or row.get("created_at"),
+                )
+        return self.history_points(device_id)
 
     def history_points(self, device_id: str) -> int:
         return len(self._history.get(device_id, ()))
@@ -200,7 +227,7 @@ class MotorHealthModel:
                 "timestamp": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
                 "health_score": round(score, 2),
             }
-            for ts, score in self._history.get(device_id, ())
+            for ts, score in self._series(device_id)
         ]
 
     @staticmethod
@@ -222,10 +249,11 @@ class MotorHealthModel:
     # -- RUL --------------------------------------------------------------
     def compute_rul(self, device_id: str) -> Dict[str, Any]:
         """Fit the health trend and extrapolate remaining useful life."""
-        series = list(self._history.get(device_id, ()))
+        series = self._series(device_id)
         points = len(series)
+        span_days = (series[-1][0] - series[0][0]) / 86400.0 if series else 0.0
 
-        if points < MIN_POINTS_FOR_RUL:
+        if points < MIN_POINTS_FOR_RUL or span_days < MIN_SPAN_DAYS_FOR_RUL:
             return {
                 "status": "insufficient_data",
                 "trend_direction": "unknown",
@@ -234,10 +262,12 @@ class MotorHealthModel:
                 "order_parts_by": None,
                 "confidence": 0.0,
                 "data_points": points,
-                "points_needed": MIN_POINTS_FOR_RUL - points,
+                "points_needed": max(0, MIN_POINTS_FOR_RUL - points),
+                "observation_span_days": round(span_days, 3),
                 "message": (
-                    f"Need {MIN_POINTS_FOR_RUL} health samples to project a "
-                    f"trend; have {points}."
+                    f"Need {MIN_POINTS_FOR_RUL} running hours spread over at least "
+                    f"{MIN_SPAN_DAYS_FOR_RUL:.0f} days to project a trend; have "
+                    f"{points} over {span_days:.1f} days."
                 ),
             }
 
@@ -246,13 +276,14 @@ class MotorHealthModel:
         x = np.array([(ts - t0) / 86400.0 for ts, _ in series], dtype=float)
         y = np.array([score for _, score in series], dtype=float)
 
-        span_days = float(x[-1] - x[0])
         current_score = float(y[-1])
 
         slope, intercept, r2 = self._fit(x, y)
 
         # slope is health points per day; negative means degrading.
-        if slope < -0.01:
+        if abs(slope) > 0.01 and r2 < MIN_R2_FOR_RUL:
+            trend_direction = "uncertain"
+        elif slope < -0.01:
             trend_direction = "degrading"
         elif slope > 0.01:
             trend_direction = "improving"
@@ -337,17 +368,11 @@ class MotorHealthModel:
     # -- combined status --------------------------------------------------
     def get_status(self, device_id: str) -> Dict[str, Any]:
         """Latest health score, RUL projection and a short trend window."""
-        series = list(self._history.get(device_id, ()))
-        current = series[-1][1] if series else None
+        latest = self._latest.get(device_id)
+        current = latest[1] if latest else None
         rul = self.compute_rul(device_id)
 
-        recent = [
-            {
-                "timestamp": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
-                "health_score": round(score, 2),
-            }
-            for ts, score in series[-30:]
-        ]
+        recent = self.get_history(device_id)[-30:]
 
         return {
             "device_id": device_id,
@@ -355,7 +380,7 @@ class MotorHealthModel:
             "current_health_label": (
                 None if current is None else classify_health_label(current)
             ),
-            "data_points": len(series),
+            "data_points": self.history_points(device_id),
             "rul": rul,
             "trend_direction": rul.get("trend_direction", "unknown"),
             "recent_trend": recent,

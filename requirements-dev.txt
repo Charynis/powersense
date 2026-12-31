@@ -1,0 +1,4 @@
+# Test tooling (local and CI only, never needed on Render).
+# Run with: python -m pytest
+-r requirements.txt
+pytest

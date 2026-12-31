@@ -533,7 +533,7 @@ def models_status(device_id: str) -> Dict[str, Any]:
         "anomaly_trained": bool(anomaly.get("trained")),
         "forecast_trained": bool(forecast.get("trained")),
         "health_data_points": health_points,
-        "health_rul_ready": health_points >= 10,
+        "health_rul_ready": bundle.health.compute_rul(device_id)["status"] == "ok",
         "last_trained": last_trained,
         "anomaly": anomaly,
         "forecast": forecast,

@@ -33,6 +33,12 @@ OFF_POWER_THRESHOLD_PCT_OF_RATED = 10.0
 # real load.
 OFF_CURRENT_PCT_OF_RATED = 10.0
 
+# Power factor is "low" below this, or below the machine's own rated PF minus
+# the margin when that is lower. A small shaded-pole fan is healthy at 0.50 and
+# must not be judged by the limit meant for an industrial motor.
+PF_LOW_LIMIT = 0.70
+PF_LOW_MARGIN = 0.15
+
 # Number of trailing power samples used for the stability index.
 STABILITY_WINDOW = 20
 
@@ -117,6 +123,23 @@ def classify_pf_status(power_factor: float) -> str:
     return "critical"
 
 
+def pf_low_limit(rated_pf: float) -> float:
+    """Power factor below which this particular machine is abnormal."""
+    if rated_pf <= 0:
+        return PF_LOW_LIMIT
+    return min(PF_LOW_LIMIT, rated_pf - PF_LOW_MARGIN)
+
+
+def is_dropout(row: Dict[str, Any]) -> bool:
+    """True when a row carries no measurement (meter unpowered or not replying).
+
+    The PZEM is powered from the mains it measures, so a voltage of zero means
+    "no data", never "the machine is drawing nothing". A row with no voltage
+    key at all is given the benefit of the doubt.
+    """
+    return "voltage" in row and _f(row["voltage"]) <= 0.0
+
+
 def classify_voltage_status(deviation_pct: float) -> str:
     """Supply voltage band relative to nominal."""
     dev = abs(deviation_pct)
@@ -171,7 +194,7 @@ def _history_power_series(history: Optional[List[Dict[str, Any]]]) -> List[float
         return []
     series: List[float] = []
     for row in history:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or is_dropout(row):
             continue
         value = row.get("active_power")
         if value is None:
@@ -186,7 +209,7 @@ def _history_series(history: Optional[List[Dict[str, Any]]], key: str, window: i
         return []
     series: List[float] = []
     for row in history:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or is_dropout(row):
             continue
         value = row.get(key)
         if value is None:
@@ -277,7 +300,7 @@ def _collect_inline_alerts(d: Dict[str, Any], config: MachineConfig) -> List[str
         flags.append("VOLTAGE_CRITICAL")
     elif d["voltage_status"] == "warning":
         flags.append("VOLTAGE_WARNING")
-    if d["pf_status"] in ("poor", "critical") and d["machine_state"] not in (
+    if d["power_factor"] < pf_low_limit(config.rated_pf) and d["machine_state"] not in (
         "off",
         "idle",
     ):
@@ -449,6 +472,12 @@ def calculate_derived_values(
         except statistics.StatisticsError:
             return 0.0
 
+    dropout_streak = 0
+    for row in reversed(history or [reading]):
+        if not (isinstance(row, dict) and _f(row.get("voltage")) <= 0.0):
+            break
+        dropout_streak += 1
+
     power_mean = sum(power_series) / len(power_series) if power_series else active_power
     pf_recent_avg = sum(pf_series) / len(pf_series) if pf_series else power_factor
 
@@ -514,6 +543,7 @@ def calculate_derived_values(
         },
         # --- internal stats (filtered out before the DB insert) ---
         "_history_len": len(power_series),
+        "_dropout_streak": dropout_streak,
         "_power_mean": _round(power_mean, 3),
         "_power_cv": _round(_cv(power_series), 4),
         "_current_cv": _round(_cv(current_series), 4),
@@ -525,6 +555,21 @@ def calculate_derived_values(
     out["alerts"] = ", ".join(_collect_inline_alerts(out, config))
     out["alert_flags"] = _collect_inline_alerts(out, config)
     return out
+
+
+def total_energy_kwh(rows: List[Dict[str, Any]]) -> float:
+    """Energy used across oldest-first rows of the meter's cumulative counter.
+
+    Zeros are skipped because they are either a dropout, which jumps straight
+    back to the old value, or the first moment after a reset, where the next
+    value already holds everything used since. Any drop between the remaining
+    values is a real reset, so the new value counts in full.
+    """
+    counter = [e for e in (_f(r.get("active_energy")) for r in rows) if e > 0.0]
+    return sum(
+        now - before if now >= before else now
+        for before, now in zip(counter, counter[1:])
+    )
 
 
 def summarize_readings(
@@ -548,24 +593,22 @@ def summarize_readings(
             "reading_count": 0,
         }
 
+    reading_count = len(rows)
+    total_energy = total_energy_kwh(rows)
+    # Average only real measurements; if there are none, every value is zero.
+    rows = [r for r in rows if not is_dropout(r)] or rows
+
     powers = [_f(r.get("active_power")) for r in rows]
     pfs = [_clamp(_f(r.get("power_factor")), 0.0, 1.0) for r in rows]
     voltages = [_f(r.get("voltage")) for r in rows]
     currents = [_f(r.get("current")) for r in rows]
     freqs = [_f(r.get("frequency")) for r in rows]
-    energies = [_f(r.get("active_energy")) for r in rows]
 
     rated_power = config.rated_power if config.rated_power > 0 else 1.0
     idle_cutoff = rated_power * config.idle_threshold_pct / 100.0
     idle_count = sum(
         1 for p in powers if p < idle_cutoff
     )
-
-    # active_energy is a monotonically increasing cumulative counter on the
-    # PZEM, so the day's consumption is the span -- unless the counter was
-    # reset mid-window, in which case fall back to the final value.
-    energy_span = max(energies) - min(energies)
-    total_energy = energy_span if energy_span >= 0 else max(energies)
 
     return {
         "avg_power": _round(sum(powers) / len(powers), 3),
@@ -578,5 +621,5 @@ def summarize_readings(
         "avg_current": _round(sum(currents) / len(currents), 3),
         "avg_frequency": _round(sum(freqs) / len(freqs), 3),
         "idle_percent": _round(idle_count / len(rows) * 100.0, 2),
-        "reading_count": len(rows),
+        "reading_count": reading_count,
     }

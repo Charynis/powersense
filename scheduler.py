@@ -139,7 +139,10 @@ def run_engine_job(device_id: str = DEVICE_ID) -> Dict[str, Any]:
 
         # Feed the health trend on every engine pass so the RUL regression has
         # data even before the 6-hourly health job first runs.
-        bundle.health.update_trend(device_id, derived.get("motor_health_score", 0.0))
+        if bundle.health.is_trend_sample(derived):
+            bundle.health.update_trend(
+                device_id, derived["motor_health_score"], derived["timestamp"]
+            )
 
         logger.info(
             "engine: %s state=%s power=%.1fW pf=%.2f health=%.1f saved=%s",
@@ -240,11 +243,12 @@ def run_fault_job(device_id: str = DEVICE_ID) -> Dict[str, Any]:
 
         alert_result = alerts_mod.check_and_send_alerts(device_id, derived, fault)
 
-        # Close open alerts for conditions that have cleared.
+        # Close open alerts for conditions that have cleared. With no signal
+        # nothing is known to have cleared, so everything stays open.
         active_codes = {
             f.get("fault_type") for f in (fault.get("all_faults") or [])
         }
-        if fault.get("fault_type") == "NORMAL":
+        if fault.get("fault_type") != "NO_SIGNAL":
             for row in db.get_alerts(device_id, resolved=False, limit=50):
                 code = row.get("code")
                 if code and code not in active_codes:
