@@ -4,9 +4,11 @@
  * Single-file React dashboard for the PowerSense Pro industrial IoT pipeline.
  * Reads raw readings + latest derived values directly from Supabase (anon
  * key, read-only), and reads ML predictions + the combined summary from the
- * Render-hosted FastAPI pipeline. Falls back to realistic mock data whenever
- * Supabase is not configured or a fetch fails, so the dashboard is always
- * demoable even with nothing wired up yet.
+ * Render-hosted FastAPI pipeline.
+ *
+ * Never shows an invented number: a value that could not be loaded is "--", and
+ * old values are labelled with their age. Sample data appears only in a build
+ * made with VITE_DEMO_MODE=true, which is marked "Demo data" throughout.
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -64,6 +66,8 @@ const READINGS_LIMIT = 100;
 // with its privileged service key.
 const READINGS_TABLE = "energy_readings_public";
 
+const DEMO_MODE = import.meta.env.VITE_DEMO_MODE === "true";
+
 const isSupabaseConfigured =
   typeof SUPABASE_URL === "string" &&
   typeof SUPABASE_ANON_KEY === "string" &&
@@ -77,7 +81,7 @@ const supabase = isSupabaseConfigured
   : null;
 
 // ---------------------------------------------------------------------------
-// Mock data (used whenever Supabase / the API is unreachable or unconfigured)
+// Sample data (VITE_DEMO_MODE=true only)
 // ---------------------------------------------------------------------------
 const mockReading = {
   voltage: 228.5,
@@ -115,7 +119,7 @@ const mockPredictions = {
     label: "NORMAL",
     details: { severity: "none", action: "Continue normal operation", evidence: [] },
   },
-  health: { value: 78, label: "good", details: { rul_days: 142, trend_direction: "stable" } },
+  health: { value: 78, label: "good", details: {} },
 };
 
 /** 100 synthetic readings at the real device cadence (5s), newest-first --
@@ -156,9 +160,11 @@ const num = (v, fallback = 0) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
 };
-const fmt = (v, digits = 1) => num(v).toFixed(digits);
+const EMPTY = "--";
+const missing = (v) => v == null || !Number.isFinite(Number(v));
+const fmt = (v, digits = 1) => (missing(v) ? EMPTY : num(v).toFixed(digits));
 const rupee = (v, digits = 2) =>
-  `₹${num(v).toLocaleString("en-IN", {
+  missing(v) ? EMPTY : `₹${num(v).toLocaleString("en-IN", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   })}`;
@@ -166,10 +172,12 @@ const rupee = (v, digits = 2) =>
 /** Like fmt(), but keeps two significant digits for small values -- a 3 W
  * table fan forecasts 0.052 kWh/day, which fmt(v, 1) would flatten to "0.1". */
 const fmtAuto = (v, digits = 1) => {
+  if (missing(v)) return EMPTY;
   const n = num(v);
   return n !== 0 && Math.abs(n) < 1 ? String(Number(n.toPrecision(2))) : n.toFixed(digits);
 };
 const rupeeAuto = (v, digits = 2) => {
+  if (missing(v)) return EMPTY;
   const n = num(v);
   return n !== 0 && Math.abs(n) < 0.01 ? `₹${Number(n.toPrecision(2))}` : rupee(n, digits);
 };
@@ -185,8 +193,13 @@ function formatAge(ms) {
 
 // A reading older than this means the device has stopped posting.
 const STALE_AFTER_MS = 3 * 60 * 1000;
+// Longest normal wait for a new result: every 5 min, every 30 min.
+const RESULT_MAX_AGE_MS = { anomaly: 12 * 60 * 1000, fault: 12 * 60 * 1000, forecast: 65 * 60 * 1000 };
+
+const ageMs = (iso) => (iso ? Date.now() - new Date(iso).getTime() : null);
 
 function healthColor(score) {
+  if (missing(score)) return "var(--text-dim)";
   const s = num(score);
   if (s > 85) return "var(--green)";
   if (s > 70) return "var(--accent)";
@@ -196,6 +209,7 @@ function healthColor(score) {
 }
 
 function pfColor(pf) {
+  if (missing(pf)) return "var(--text-dim)";
   const v = num(pf);
   if (v >= 0.95) return "var(--green)";
   if (v >= 0.85) return "var(--accent)";
@@ -213,8 +227,10 @@ function severityColor(severity) {
       return "var(--yellow)";
     case "low":
       return "var(--accent)";
-    default:
+    case "none":
       return "var(--green)";
+    default:
+      return "var(--text-dim)";
   }
 }
 
@@ -309,67 +325,38 @@ function describeArc(cx, cy, r, startAngle, endAngle) {
 // ---------------------------------------------------------------------------
 // Data fetching
 // ---------------------------------------------------------------------------
-async function fetchReadings() {
-  if (!supabase) return { data: generateMockReadings(), live: false };
-  try {
-    const { data, error } = await supabase
-      .from(READINGS_TABLE)
-      .select("*")
-      .eq("device_id", DEVICE_ID)
-      .order("created_at", { ascending: false })
-      .limit(READINGS_LIMIT);
-    if (error) throw error;
-    if (!data || data.length === 0) {
-      return { data: generateMockReadings(), live: false };
+// Each returns real data or throws. Nothing here may invent a value.
+async function querySupabase(table, timeColumn, limit) {
+  if (!supabase) throw new Error("Supabase is not configured");
+  const { data, error } = await supabase
+    .from(table)
+    .select("*")
+    .eq("device_id", DEVICE_ID)
+    .order(timeColumn, { ascending: false })
+    .limit(limit);
+  if (error) throw error;
+  return data ?? [];
+}
+
+async function queryApi(path) {
+  const res = await fetch(`${API_URL}${path}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+const SOURCES = DEMO_MODE
+  ? {
+      readings: async () => generateMockReadings(),
+      derived: async () => ({ ...mockDerived, timestamp: new Date().toISOString() }),
+      predictions: async () => mockPredictions,
+      summary: async () => null,
     }
-    return { data, live: true };
-  } catch (err) {
-    console.error("[PowerSense] fetchReadings failed, using mock data:", err);
-    return { data: generateMockReadings(), live: false };
-  }
-}
-
-async function fetchDerived() {
-  if (!supabase) return mockDerived;
-  try {
-    const { data, error } = await supabase
-      .from("derived_values")
-      .select("*")
-      .eq("device_id", DEVICE_ID)
-      .order("timestamp", { ascending: false })
-      .limit(1);
-    if (error) throw error;
-    if (!data || data.length === 0) return mockDerived;
-    return data[0];
-  } catch (err) {
-    console.error("[PowerSense] fetchDerived failed, using mock data:", err);
-    return mockDerived;
-  }
-}
-
-async function fetchPredictions() {
-  try {
-    const res = await fetch(`${API_URL}/predictions/${DEVICE_ID}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = await res.json();
-    const preds = json?.predictions ?? {};
-    return Object.keys(preds).length > 0 ? preds : mockPredictions;
-  } catch (err) {
-    console.error("[PowerSense] fetchPredictions failed, using mock data:", err);
-    return mockPredictions;
-  }
-}
-
-async function fetchSummary() {
-  try {
-    const res = await fetch(`${API_URL}/summary/${DEVICE_ID}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.error("[PowerSense] fetchSummary failed:", err);
-    return null;
-  }
-}
+  : {
+      readings: () => querySupabase(READINGS_TABLE, "created_at", READINGS_LIMIT),
+      derived: async () => (await querySupabase("derived_values", "timestamp", 1))[0] ?? null,
+      predictions: async () => (await queryApi(`/predictions/${DEVICE_ID}`)).predictions ?? {},
+      summary: () => queryApi(`/summary/${DEVICE_ID}`),
+    };
 
 // ---------------------------------------------------------------------------
 // Small reusable pieces
@@ -383,7 +370,7 @@ function ProgressBar({ label, value, min, max, unit, digits = 1, colorFn }) {
       <div className="ps-reading-head">
         <span className="ps-reading-label">{label}</span>
         <span className="ps-reading-value">
-          {fmt(v, digits)} {unit}
+          {fmt(value, digits)} {unit}
         </span>
       </div>
       <div className="ps-track">
@@ -423,25 +410,36 @@ const MODEL_LABELS = {
   recent_level: "Recent level (baseline)",
 };
 
+/** Warns when a stored result is older than its job's normal interval. */
+function AgeNote({ row, type }) {
+  const age = ageMs(row?.created_at);
+  if (age == null || age <= RESULT_MAX_AGE_MS[type]) return null;
+  return (
+    <div className="ps-pred-detail" style={{ color: "var(--yellow)" }}>
+      old result: {formatAge(age)} ago
+    </div>
+  );
+}
+
 /** Which model produced a prediction, from its details.backend. */
 function ModelBadge({ backend }) {
   if (!backend) return null;
   return <div className="ps-pred-detail ps-pred-detail-dim">model: {MODEL_LABELS[backend] || backend}</div>;
 }
 
-function PredictionCard({ icon: Icon, title, trained, children }) {
+function PredictionCard({ icon: Icon, title, ready, waiting, children }) {
   return (
     <div className="ps-card ps-pred-card">
       <div className="ps-pred-head">
         <Icon size={16} />
         <span>{title}</span>
       </div>
-      {trained ? (
+      {ready ? (
         <div className="ps-pred-body">{children}</div>
       ) : (
         <div className="ps-pred-training">
           <PauseCircle size={14} />
-          <span>Model training&hellip;</span>
+          <span>{waiting}</span>
         </div>
       )}
     </div>
@@ -473,28 +471,29 @@ function CustomTooltip({ active, payload }) {
 // ---------------------------------------------------------------------------
 export default function EnergyDashboard() {
   const [theme, setTheme] = useState("dark");
-  const [readings, setReadings] = useState(() => generateMockReadings());
-  const [derived, setDerived] = useState(mockDerived);
-  const [predictions, setPredictions] = useState(mockPredictions);
-  const [summary, setSummary] = useState(null);
-  const [liveMode, setLiveMode] = useState(false);
+  // undefined = not loaded yet. After a failed refresh the last real value stays
+  // on screen, and `failed` drives the warning that it may be out of date.
+  const [data, setData] = useState({});
+  const [failed, setFailed] = useState({});
   const [lastUpdated, setLastUpdated] = useState(null);
   const [isFetching, setIsFetching] = useState(false);
 
   const loadAll = useCallback(async () => {
     setIsFetching(true);
     // Apply each source as soon as it lands: the Render free tier can take
-    // ~50 s to cold-start, and the Supabase-backed cards shouldn't sit on
-    // mock data while the predictions call waits for it.
-    await Promise.allSettled([
-      fetchReadings().then((r) => {
-        setReadings(r.data);
-        setLiveMode(r.live);
-      }),
-      fetchDerived().then(setDerived),
-      fetchPredictions().then(setPredictions),
-      fetchSummary().then(setSummary),
-    ]);
+    // about a minute to wake, and the other cards should not wait for it.
+    await Promise.all(
+      Object.entries(SOURCES).map(async ([name, load]) => {
+        try {
+          const value = await load();
+          setData((d) => ({ ...d, [name]: value }));
+          setFailed((f) => ({ ...f, [name]: false }));
+        } catch (err) {
+          console.error(`[PowerSense] loading ${name} failed:`, err);
+          setFailed((f) => ({ ...f, [name]: true }));
+        }
+      })
+    );
 
     setLastUpdated(new Date());
     setIsFetching(false);
@@ -506,7 +505,10 @@ export default function EnergyDashboard() {
     return () => clearInterval(id);
   }, [loadAll]);
 
-  const latestReading = readings[0] || mockReading;
+  const { derived, predictions, summary } = data;
+  const readings = useMemo(() => data.readings ?? [], [data.readings]);
+  const latestReading = readings[0] ?? {};
+  const hasReading = readings.length > 0;
 
   const chartData = useMemo(() => {
     return [...readings].reverse().map((r) => ({
@@ -517,7 +519,7 @@ export default function EnergyDashboard() {
   }, [readings]);
 
   const peakPowerToday = useMemo(() => {
-    if (!readings.length) return 0;
+    if (!readings.length) return null;
     return Math.max(...readings.map((r) => num(r.active_power)));
   }, [readings]);
 
@@ -525,11 +527,11 @@ export default function EnergyDashboard() {
   // spec), not a true calendar-day window -- the pipeline posts every 5s, so
   // 100 rows covers only the most recent few minutes in a live deployment.
 
-  const readingAgeMs = lastUpdated
-    ? lastUpdated.getTime() - new Date(latestReading.created_at).getTime()
-    : 0;
-  const isStale = liveMode && readingAgeMs > STALE_AFTER_MS;
-
+  const readingAgeMs = ageMs(latestReading.created_at);
+  const isStale = readingAgeMs > STALE_AFTER_MS;
+  // Calculated values can lag behind the raw readings when the backend sleeps.
+  const derivedAgeMs = ageMs(derived?.timestamp);
+  const derivedIsOld = derivedAgeMs > STALE_AFTER_MS;
   // Bar scales follow the machine's rated values from the backend config, so
   // a 0.025 A fan doesn't render as an empty bar on a 10 A scale.
   const ratedCurrent = num(summary?.config?.rated_current, 10);
@@ -538,10 +540,22 @@ export default function EnergyDashboard() {
 
   const rul = summary?.health?.rul;
 
-  const machineState = String(derived?.machine_state || "off").toLowerCase();
+  const lastState = String(derived?.machine_state || "unknown").toLowerCase();
+  const machineState = derivedIsOld ? "unknown" : lastState;
   const isOverload = machineState === "overload" && !isStale;
 
+  const notices = [
+    failed.readings && "Cannot reach the database. Live readings are not updating.",
+    (failed.predictions || failed.summary) &&
+      "Cannot reach the analysis server. It may need a minute to wake up.",
+    derivedIsOld && !isStale &&
+      `Health, cost and state were last calculated ${formatAge(derivedAgeMs)} ago.`,
+  ].filter(Boolean);
+  const waitingFor = (name) =>
+    failed[name] ? "Unavailable" : data[name] === undefined ? "Loading…" : "No result yet";
+
   const dailyCarbon = useMemo(() => {
+    if (!derived) return null;
     const perHour = num(derived?.carbon_footprint_kg);
     const costPerHour = num(derived?.cost_per_hour);
     const dailyCost = num(derived?.daily_cost_projected);
@@ -585,7 +599,7 @@ export default function EnergyDashboard() {
 
   const faultPrediction = predictions?.fault;
   const faultDetails = faultPrediction?.details || {};
-  const faultSeverity = String(faultDetails.severity || "none").toLowerCase();
+  const faultSeverity = String(faultDetails.severity || "unknown").toLowerCase();
   const faultIsBad = faultSeverity === "high" || faultSeverity === "critical";
 
   const toggleTheme = () => setTheme((t) => (t === "dark" ? "light" : "dark"));
@@ -601,7 +615,7 @@ export default function EnergyDashboard() {
           <span className="ps-badge">
             <Cpu size={12} /> {DEVICE_ID}
           </span>
-          {!liveMode && (
+          {DEMO_MODE && (
             <span className="ps-badge ps-badge-muted">
               <WifiOff size={12} /> Demo data
             </span>
@@ -625,8 +639,35 @@ export default function EnergyDashboard() {
       </header>
 
       <main className="ps-main">
+        {notices.length > 0 && (
+          <section className="ps-notice" role="alert">
+            <AlertTriangle size={18} />
+            <div>
+              {notices.map((n) => (
+                <div key={n}>{n}</div>
+              ))}
+            </div>
+          </section>
+        )}
+
         {/* ---- Machine status banner ---- */}
-        {isStale ? (
+        {!hasReading ? (
+        <section className="ps-banner ps-banner-off">
+          <div className="ps-banner-icon">
+            <WifiOff size={22} />
+          </div>
+          <div className="ps-banner-text">
+            <div className="ps-banner-title">NO READINGS</div>
+            <div className="ps-banner-sub">
+              {failed.readings
+                ? "The machine's condition is unknown."
+                : data.readings === undefined
+                  ? "Loading…"
+                  : "This device has not sent any readings."}
+            </div>
+          </div>
+        </section>
+        ) : isStale ? (
         <section className="ps-banner ps-banner-off">
           <div className="ps-banner-icon">
             <WifiOff size={22} />
@@ -635,7 +676,7 @@ export default function EnergyDashboard() {
             <div className="ps-banner-title">NO RECENT DATA</div>
             <div className="ps-banner-sub">
               Last reading {formatAge(readingAgeMs)} ago ({new Date(latestReading.created_at).toLocaleString()})
-              {" "}&mdash; showing last known values. Last state: {machineState.replace("_", " ")}.
+              {" "}&mdash; showing last known values. Last state: {lastState.replace("_", " ")}.
             </div>
           </div>
         </section>
@@ -647,13 +688,15 @@ export default function EnergyDashboard() {
             {machineState === "off" && <PauseCircle size={22} />}
             {machineState === "idle" && <PauseCircle size={22} />}
             {machineState === "overload" && <AlertTriangle size={22} />}
-            {!["off", "idle", "overload"].includes(machineState) && (
+            {machineState === "unknown" && <AlertTriangle size={22} />}
+            {!["off", "idle", "overload", "unknown"].includes(machineState) && (
               <CheckCircle2 size={22} />
             )}
           </div>
           <div className="ps-banner-text">
             <div className="ps-banner-title">{machineState.toUpperCase().replace("_", " ")}</div>
             <div className="ps-banner-sub">
+              {machineState === "unknown" && "Waiting for an up-to-date result."}
               {machineState === "off" && "Machine is powered off."}
               {machineState === "idle" &&
                 `Idle -- burning ${rupee(derived?.idle_cost_per_hour, 2)}/hr with no useful output.`}
@@ -680,15 +723,15 @@ export default function EnergyDashboard() {
           <StatCard
             icon={Activity}
             label="Current Power"
-            value={fmt(derived?.active_power ?? latestReading.active_power, ratedPower < 100 ? 1 : 0)}
+            value={fmt(latestReading.active_power, ratedPower < 100 ? 1 : 0)}
             unit="W"
             color={isOverload ? "var(--red)" : undefined}
           />
           <StatCard
             icon={Gauge}
             label="Power Factor"
-            value={fmt(derived?.power_factor ?? latestReading.power_factor, 3)}
-            color={num(derived?.power_factor ?? latestReading.power_factor) < 0.85 ? "var(--red)" : "var(--green)"}
+            value={fmt(latestReading.power_factor, 3)}
+            color={pfColor(latestReading.power_factor)}
           />
           <StatCard
             icon={ShieldAlert}
@@ -757,7 +800,7 @@ export default function EnergyDashboard() {
           </div>
 
           <div className="ps-card ps-readings-card">
-            <div className="ps-card-title">Live Readings</div>
+            <div className="ps-card-title">{isStale ? "Last Readings" : "Live Readings"}</div>
             <ProgressBar
               label="Voltage"
               value={latestReading.voltage}
@@ -814,7 +857,7 @@ export default function EnergyDashboard() {
         <section className="ps-grid-2col-rev">
           <div className="ps-card ps-gauge-card">
             <div className="ps-card-title">Motor Health</div>
-            <HealthGauge score={num(derived?.motor_health_score)} />
+            <HealthGauge score={derived?.motor_health_score} />
             <div className="ps-gauge-score" style={{ color: healthColor(derived?.motor_health_score) }}>
               {fmt(derived?.motor_health_score, 0)}
               <span className="ps-gauge-max">/100</span>
@@ -831,7 +874,8 @@ export default function EnergyDashboard() {
           </div>
 
           <div className="ps-pred-grid">
-            <PredictionCard icon={Activity} title="Anomaly Status" trained={!!predictions?.anomaly}>
+            <PredictionCard icon={Activity} title="Anomaly Status" ready={!!predictions?.anomaly} waiting={waitingFor("predictions")}>
+              <AgeNote row={predictions?.anomaly} type="anomaly" />
               <div
                 className="ps-pred-main"
                 style={{ color: anomalyBucketColor(predictions?.anomaly?.label) }}
@@ -839,7 +883,7 @@ export default function EnergyDashboard() {
                 {(predictions?.anomaly?.label || "unknown").toString().replace(/_/g, " ")}
               </div>
               <div className="ps-pred-detail">
-                Confidence {fmt(num(predictions?.anomaly?.confidence) * 100, 0)}%
+                Confidence {fmt(predictions?.anomaly?.confidence * 100, 0)}%
               </div>
               <div className="ps-pred-detail ps-pred-detail-dim">
                 score {fmt(predictions?.anomaly?.value, 3)}
@@ -847,7 +891,8 @@ export default function EnergyDashboard() {
               <ModelBadge backend={predictions?.anomaly?.details?.backend} />
             </PredictionCard>
 
-            <PredictionCard icon={TrendingUp} title="24h Energy Forecast" trained={!!predictions?.forecast}>
+            <PredictionCard icon={TrendingUp} title="24h Energy Forecast" ready={!!predictions?.forecast} waiting={waitingFor("predictions")}>
+              <AgeNote row={predictions?.forecast} type="forecast" />
               <div className="ps-pred-main">{fmtAuto(predictions?.forecast?.value, 1)} kWh</div>
               <div className="ps-pred-detail">
                 Est. cost {rupeeAuto(predictions?.forecast?.details?.estimated_cost, 2)}
@@ -860,7 +905,7 @@ export default function EnergyDashboard() {
               <ModelBadge backend={predictions?.forecast?.details?.backend} />
             </PredictionCard>
 
-            <PredictionCard icon={Flame} title="PF Degradation" trained={!!pfTrend}>
+            <PredictionCard icon={Flame} title="PF Degradation" ready={!!pfTrend} waiting={hasReading ? "Needs 10 readings" : waitingFor("readings")}>
               {pfTrend?.status === "active" && (
                 <>
                   <div className="ps-pred-main" style={{ color: "var(--red)" }}>
@@ -888,11 +933,12 @@ export default function EnergyDashboard() {
               <div className="ps-pred-detail ps-pred-detail-dim">client-side trend estimate</div>
             </PredictionCard>
 
-            <PredictionCard icon={AlertTriangle} title="Fault Detection" trained={!!faultPrediction}>
+            <PredictionCard icon={AlertTriangle} title="Fault Detection" ready={!!faultPrediction} waiting={waitingFor("predictions")}>
+              <AgeNote row={faultPrediction} type="fault" />
               <div className="ps-pred-main" style={{ color: severityColor(faultSeverity) }}>
-                {faultPrediction?.label || "NORMAL"}
+                {faultPrediction?.label || "UNKNOWN"}
               </div>
-              <div className="ps-pred-detail">{faultDetails.action || "Continue normal operation"}</div>
+              <div className="ps-pred-detail">{faultDetails.action || EMPTY}</div>
               <div className="ps-pred-detail ps-pred-detail-dim">model: rule-based (12 fault rules)</div>
             </PredictionCard>
           </div>
@@ -914,7 +960,8 @@ export default function EnergyDashboard() {
             >
               {faultSeverity.toUpperCase()}
             </span>
-            <span className="ps-fault-type">{faultPrediction?.label || "NORMAL"}</span>
+            <span className="ps-fault-type">{faultPrediction?.label || "UNKNOWN"}</span>
+            <AgeNote row={faultPrediction} type="fault" />
           </div>
           {Array.isArray(faultDetails.evidence) && faultDetails.evidence.length > 0 ? (
             <ul className="ps-evidence-list">
@@ -922,13 +969,15 @@ export default function EnergyDashboard() {
                 <li key={i}>{e}</li>
               ))}
             </ul>
-          ) : (
+          ) : faultPrediction ? (
             <div className="ps-fault-clear">
               <CheckCircle2 size={14} /> No active fault conditions.
             </div>
+          ) : (
+            <div className="ps-pred-detail">{waitingFor("predictions")}. This does not mean the machine is fault-free.</div>
           )}
           <div className="ps-fault-action">
-            <strong>Action:</strong> {faultDetails.action || "Continue normal operation"}
+            <strong>Action:</strong> {faultDetails.action || EMPTY}
           </div>
           {summary?.alert_count > 0 && (
             <div className="ps-fault-footnote">
@@ -992,7 +1041,7 @@ export default function EnergyDashboard() {
 // Motor health gauge (SVG semicircle)
 // ---------------------------------------------------------------------------
 function HealthGauge({ score }) {
-  const clamped = clamp(score, 0, 100);
+  const clamped = clamp(num(score), 0, 100);
   const cx = 120;
   const cy = 120;
   const r = 95;
@@ -1006,14 +1055,16 @@ function HealthGauge({ score }) {
   return (
     <svg viewBox="0 0 240 136" className="ps-gauge-svg" role="img" aria-label="Motor health gauge">
       <path d={trackPath} fill="none" stroke="var(--track)" strokeWidth={strokeWidth} strokeLinecap="round" />
-      <path
-        d={valuePath}
-        fill="none"
-        stroke={color}
-        strokeWidth={strokeWidth}
-        strokeLinecap="round"
-        style={{ transition: "stroke 0.3s ease" }}
-      />
+      {!missing(score) && (
+        <path
+          d={valuePath}
+          fill="none"
+          stroke={color}
+          strokeWidth={strokeWidth}
+          strokeLinecap="round"
+          style={{ transition: "stroke 0.3s ease" }}
+        />
+      )}
     </svg>
   );
 }
@@ -1063,6 +1114,17 @@ const CSS = `
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   padding-bottom: 32px;
   transition: background 0.2s ease, color 0.2s ease;
+}
+
+.ps-notice {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 12px 16px;
+  border: 1px solid var(--yellow);
+  border-radius: 10px;
+  background: var(--card);
+  font-size: 14px;
 }
 
 .ps-header {
@@ -1196,7 +1258,7 @@ const CSS = `
   border: 2px solid transparent;
 }
 
-.ps-banner-off { background: rgba(139,150,168,0.12); color: var(--text-dim); }
+.ps-banner-off, .ps-banner-unknown { background: rgba(139,150,168,0.12); color: var(--text-dim); }
 .ps-banner-idle { background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.3); }
 .ps-banner-normal, .ps-banner-light_load { background: rgba(16,185,129,0.12); border-color: rgba(16,185,129,0.3); }
 .ps-banner-heavy_load { background: rgba(249,115,22,0.14); border-color: rgba(249,115,22,0.35); }

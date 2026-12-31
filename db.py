@@ -10,6 +10,7 @@ maintenance windows, flaky site wifi at a demo).
 
 import logging
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
@@ -94,8 +95,13 @@ SUMMARY_COLUMNS = (
     "reading_count",
 )
 
+REQUEST_TIMEOUT_SECONDS = 20      # the library default is 120, which stalls every job
+CLIENT_RETRY_SECONDS = 30
+PING_CACHE_SECONDS = 5
+
 _client = None
-_client_init_attempted = False
+_retry_at = 0.0                   # monotonic time before which not to try again
+_ping = (float("-inf"), False)    # (monotonic time, result) of the last check
 
 
 # ---------------------------------------------------------------------------
@@ -103,14 +109,13 @@ _client_init_attempted = False
 # ---------------------------------------------------------------------------
 def get_client():
     """Return a cached Supabase client, or None if it cannot be created."""
-    global _client, _client_init_attempted
+    global _client, _retry_at
 
     if _client is not None:
         return _client
-    if _client_init_attempted:
+    if time.monotonic() < _retry_at:
         return None
-
-    _client_init_attempted = True
+    _retry_at = time.monotonic() + CLIENT_RETRY_SECONDS
 
     if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
         logger.error(
@@ -120,9 +125,13 @@ def get_client():
         return None
 
     try:
-        from supabase import create_client
+        from supabase import ClientOptions, create_client
 
-        _client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+        _client = create_client(
+            SUPABASE_URL,
+            SUPABASE_SERVICE_KEY,
+            options=ClientOptions(postgrest_client_timeout=REQUEST_TIMEOUT_SECONDS),
+        )
         logger.info("Supabase client initialised for %s", SUPABASE_URL)
         return _client
     except Exception as exc:
@@ -131,8 +140,22 @@ def get_client():
 
 
 def is_connected() -> bool:
-    """True when a Supabase client could be built."""
-    return get_client() is not None
+    """True when the database answers a query. Checked at most every few seconds."""
+    global _ping
+    checked_at, ok = _ping
+    if time.monotonic() - checked_at < PING_CACHE_SECONDS:
+        return ok
+
+    client = get_client()
+    ok = False
+    if client is not None:
+        try:
+            client.table(T_READINGS).select("id").limit(1).execute()
+            ok = True
+        except Exception as exc:
+            logger.error("Database check failed: %s", exc)
+    _ping = (time.monotonic(), ok)
+    return ok
 
 
 def _utc_now_iso() -> str:
@@ -524,6 +547,27 @@ def resolve_alerts_by_code(device_id: str, code: str) -> bool:
         return True
     except Exception as exc:
         logger.error("resolve_alerts_by_code(%s, %s) failed: %s", device_id, code, exc)
+        return False
+
+
+def open_alert_exists(device_id: str, code: str) -> bool:
+    """True while an alert with this code is still unresolved."""
+    client = get_client()
+    if client is None:
+        return False
+    try:
+        res = (
+            client.table(T_ALERTS)
+            .select("id")
+            .eq("device_id", device_id)
+            .eq("code", code)
+            .eq("resolved", False)
+            .limit(1)
+            .execute()
+        )
+        return bool(res.data)
+    except Exception as exc:
+        logger.error("open_alert_exists(%s, %s) failed: %s", device_id, code, exc)
         return False
 
 

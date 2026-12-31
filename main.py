@@ -2,20 +2,25 @@
 PowerSense Pro -- FastAPI application.
 
 Serves the React dashboard's API surface and hosts the background scheduler
-that runs the derived-values engine and the ML jobs. CORS is wide open because
-the dashboard is a static SPA on a different origin.
+that runs the derived-values engine and the ML jobs.
+
+Reading is public. Everything that writes, trains or uploads needs the
+X-API-Key header to match ADMIN_API_KEY, and is switched off while that is unset.
 
 Run locally:   uvicorn main:app --reload
 Run on Render: uvicorn main:app --host 0.0.0.0 --port $PORT
 """
 
+import hmac
 import logging
 import os
+import re
+import tempfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, Optional
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Path, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -44,13 +49,20 @@ VALID_PREDICTION_TYPES = ("anomaly", "fault", "forecast", "health")
 
 # --- model upload (see POST /models/upload) ---
 MODEL_UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "trained")
-ALLOWED_MODEL_EXTENSIONS = (".pt", ".pkl")
+# Only .pt: loading a .pkl can run any code, so it is never taken from the network.
+MODEL_FILENAME = re.compile(r"(anomaly|forecast)_[A-Za-z0-9_-]{1,64}\.pt")
 MAX_MODEL_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB -- generous for these small models
-# Optional shared-secret guard. Unset (the default) means the endpoint is
-# open -- fine for a local/hackathon demo, but set this in Render's
-# environment once the URL is something other people could stumble onto:
-# anyone who can reach POST /models/upload can overwrite the live models.
-UPLOAD_API_KEY = os.environ.get("UPLOAD_API_KEY", "")
+
+# --- access ---
+ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY", "")
+# Websites whose JavaScript may read this API, comma separated.
+ALLOWED_ORIGINS = [
+    o.strip().rstrip("/")
+    for o in os.environ.get("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
+    if o.strip()
+]
+# Ids become part of model file names, so no slashes or dots.
+DEVICE_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 
 
 def _now() -> str:
@@ -70,7 +82,7 @@ class ReadingPayload(BaseModel):
 
 
 class CalculateRequest(BaseModel):
-    device_id: str = Field(default=DEVICE_ID)
+    device_id: str = Field(default=DEVICE_ID, pattern=DEVICE_ID_PATTERN)
     reading: ReadingPayload
     save: bool = Field(
         default=False, description="Also persist the result to derived_values"
@@ -78,7 +90,7 @@ class CalculateRequest(BaseModel):
 
 
 class TriggerRequest(BaseModel):
-    device_id: str = Field(default=DEVICE_ID)
+    device_id: str = Field(default=DEVICE_ID, pattern=DEVICE_ID_PATTERN)
 
 
 # ---------------------------------------------------------------------------
@@ -87,6 +99,8 @@ class TriggerRequest(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("PowerSense Pro %s starting up (device=%s)", VERSION, DEVICE_ID)
+    if not ADMIN_API_KEY:
+        logger.warning("ADMIN_API_KEY is not set -- write endpoints are disabled")
     logger.info(
         "Supabase connected: %s | alert channels: %s",
         db.is_connected(),
@@ -110,6 +124,34 @@ async def lifespan(app: FastAPI):
     sched.shutdown_scheduler()
 
 
+# ---------------------------------------------------------------------------
+# access control
+# ---------------------------------------------------------------------------
+def require_admin(x_api_key: Annotated[str, Header()] = "") -> None:
+    """Guard for every endpoint that changes something."""
+    if not ADMIN_API_KEY:
+        raise HTTPException(status_code=503, detail="Disabled: ADMIN_API_KEY is not set on the server")
+    if not hmac.compare_digest(x_api_key.encode(), ADMIN_API_KEY.encode()):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+
+
+ADMIN_ONLY = [Depends(require_admin)]
+
+
+def known_device(device_id: Annotated[str, Path(pattern=DEVICE_ID_PATTERN)]) -> str:
+    """Refuse made-up device ids: each one would load models and hold memory."""
+    if (
+        device_id == DEVICE_ID
+        or device_id in sched.registry_devices()
+        or db.get_latest_reading(device_id)
+    ):
+        return device_id
+    raise HTTPException(status_code=404, detail="Unknown device")
+
+
+KnownDevice = Annotated[str, Depends(known_device)]
+
+
 app = FastAPI(
     title="PowerSense Pro",
     description=(
@@ -123,10 +165,9 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET"],
 )
 
 
@@ -136,7 +177,7 @@ async def unhandled_exception_handler(request, exc: Exception):
     logger.exception("Unhandled error on %s: %s", request.url.path, exc)
     return JSONResponse(
         status_code=500,
-        content={"detail": "Internal server error", "error": str(exc)},
+        content={"detail": "Internal server error"},
     )
 
 
@@ -170,11 +211,27 @@ def root() -> Dict[str, Any]:
 
 @app.get("/health")
 def health() -> Dict[str, Any]:
+    """Always 200 while the API runs: Render restarts the service otherwise, and
+    a restart cannot fix an unplugged sensor. Monitors should read `status`."""
+    connected = db.is_connected()
+    device = sched.device_status(DEVICE_ID)
+    problems = []
+    if not connected:
+        problems.append("database_unreachable")
+    elif device["online"] is None:
+        problems.append("no_device_data")
+    elif not device["online"]:
+        problems.append("device_offline")
+    if ENABLE_SCHEDULER and sched.get_scheduler() is None:
+        problems.append("scheduler_stopped")
+
     return {
-        "status": "healthy",
+        "status": "degraded" if problems else "healthy",
+        "problems": problems,
+        "device": device,
         "timestamp": _now(),
         "version": VERSION,
-        "database_connected": db.is_connected(),
+        "database_connected": connected,
         "scheduler_running": sched.get_scheduler() is not None,
         "jobs": sched.job_status(),
     }
@@ -192,7 +249,7 @@ def devices() -> Dict[str, Any]:
 # derived values
 # ---------------------------------------------------------------------------
 @app.get("/derived/{device_id}/latest")
-def derived_latest(device_id: str) -> Dict[str, Any]:
+def derived_latest(device_id: KnownDevice) -> Dict[str, Any]:
     row = db.get_latest_derived(device_id)
     if row:
         return row
@@ -214,7 +271,7 @@ def derived_latest(device_id: str) -> Dict[str, Any]:
 
 @app.get("/derived/{device_id}")
 def derived_history(
-    device_id: str,
+    device_id: KnownDevice,
     hours: int = Query(default=24, ge=1, le=720, description="Look-back window"),
 ) -> Dict[str, Any]:
     rows = db.get_derived_hours(device_id, hours=hours)
@@ -251,7 +308,7 @@ def _own_backend_filter(device_id: str):
 
 
 @app.get("/predictions/{device_id}")
-def predictions_all(device_id: str) -> Dict[str, Any]:
+def predictions_all(device_id: KnownDevice) -> Dict[str, Any]:
     latest = db.get_latest_predictions_by_type(device_id, keep=_own_backend_filter(device_id))
     return {
         "device_id": device_id,
@@ -263,7 +320,7 @@ def predictions_all(device_id: str) -> Dict[str, Any]:
 
 @app.get("/predictions/{device_id}/{prediction_type}")
 def predictions_by_type(
-    device_id: str,
+    device_id: KnownDevice,
     prediction_type: str,
     limit: int = Query(default=50, ge=1, le=500),
 ) -> Dict[str, Any]:
@@ -288,7 +345,7 @@ def predictions_by_type(
 # summary
 # ---------------------------------------------------------------------------
 @app.get("/summary/{device_id}")
-def summary(device_id: str) -> Dict[str, Any]:
+def summary(device_id: KnownDevice) -> Dict[str, Any]:
     """One call that fills the whole dashboard."""
     derived = db.get_latest_derived(device_id)
 
@@ -330,7 +387,7 @@ def summary(device_id: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 @app.get("/alerts/{device_id}")
 def alerts_list(
-    device_id: str,
+    device_id: KnownDevice,
     resolved: Optional[bool] = Query(
         default=False, description="false=open, true=resolved, omit via all=true for both"
     ),
@@ -350,7 +407,7 @@ def alerts_list(
 # ---------------------------------------------------------------------------
 # actions
 # ---------------------------------------------------------------------------
-@app.post("/calculate")
+@app.post("/calculate", dependencies=ADMIN_ONLY)
 def calculate(payload: CalculateRequest) -> Dict[str, Any]:
     """Compute derived values for an ad-hoc reading, without waiting for a job."""
     device_id = payload.device_id or DEVICE_ID
@@ -387,7 +444,7 @@ def calculate(payload: CalculateRequest) -> Dict[str, Any]:
     }
 
 
-@app.post("/trigger")
+@app.post("/trigger", dependencies=ADMIN_ONLY)
 def trigger(payload: TriggerRequest) -> Dict[str, Any]:
     """Run the full pipeline once, right now."""
     device_id = payload.device_id or DEVICE_ID
@@ -400,71 +457,43 @@ def trigger(payload: TriggerRequest) -> Dict[str, Any]:
     return result
 
 
-@app.post("/retrain/{device_id}")
-def retrain(device_id: str) -> Dict[str, Any]:
+@app.post("/retrain/{device_id}", dependencies=ADMIN_ONLY)
+def retrain(device_id: KnownDevice) -> Dict[str, Any]:
     """Force a refit of the anomaly and forecast models."""
     return sched.run_retrain(device_id)
 
 
-@app.post("/models/upload")
-async def upload_model(
-    file: UploadFile = File(...),
-    device_id: str = Form(default=""),
-    x_upload_key: Optional[str] = Header(default=None, alias="X-Upload-Key"),
-) -> Dict[str, Any]:
-    """Accept a trained model/scaler file and drop it into ./models/trained/.
+@app.post("/models/upload", dependencies=ADMIN_ONLY)
+async def upload_model(file: UploadFile = File(...)) -> Dict[str, Any]:
+    """Install a trained model, e.g. anomaly_table_fan.pt, and start using it.
 
-    Matches the upload_models.py training-companion script: multipart field
-    `file`, plus an informational `device_id` form field. Only .pt and .pkl
-    are accepted. The saved filename is whatever the uploader sent (sanitised
-    to a bare basename) -- it's expected to already follow the training
-    script's naming, e.g. anomaly_hackathon_machine.pt or anomaly_scaler.pkl.
-
-    After saving, every currently-loaded device's models are asked to reload
-    so an upload takes effect immediately, without a redeploy.
+    The file is written beside the live one and swapped in only when complete,
+    so a failed upload leaves the working model in place.
     """
-    if UPLOAD_API_KEY and x_upload_key != UPLOAD_API_KEY:
-        raise HTTPException(status_code=401, detail="Invalid or missing X-Upload-Key header")
-
-    safe_name = os.path.basename((file.filename or "").strip())
-    ext = os.path.splitext(safe_name)[1].lower()
-    if not safe_name or safe_name in (".", ".."):
-        raise HTTPException(status_code=400, detail="Invalid filename")
-    if ext not in ALLOWED_MODEL_EXTENSIONS:
+    name = file.filename or ""
+    if not MODEL_FILENAME.fullmatch(name):
         raise HTTPException(
             status_code=400,
-            detail=f"Only {', '.join(ALLOWED_MODEL_EXTENSIONS)} files are accepted, got '{ext or '(none)'}'",
+            detail="File name must be anomaly_<device>.pt or forecast_<device>.pt",
         )
 
     os.makedirs(MODEL_UPLOAD_DIR, exist_ok=True)
-    dest_path = os.path.join(MODEL_UPLOAD_DIR, safe_name)
-
     size = 0
+    fd, temp_path = tempfile.mkstemp(dir=MODEL_UPLOAD_DIR, suffix=".part")
     try:
-        with open(dest_path, "wb") as out:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
+        with os.fdopen(fd, "wb") as out:
+            while chunk := await file.read(1024 * 1024):
                 size += len(chunk)
                 if size > MAX_MODEL_UPLOAD_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"File too large (limit {MAX_MODEL_UPLOAD_BYTES // (1024*1024)} MB)",
-                    )
+                    raise HTTPException(status_code=413, detail="File too large")
                 out.write(chunk)
-    except HTTPException:
-        if os.path.exists(dest_path):
-            os.remove(dest_path)
-        raise
-    except Exception as exc:
-        if os.path.exists(dest_path):
-            os.remove(dest_path)
-        raise HTTPException(status_code=500, detail=f"Failed to save file: {exc}")
+        os.replace(temp_path, os.path.join(MODEL_UPLOAD_DIR, name))
     finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
         await file.close()
 
-    logger.info("Model uploaded: %s (%d bytes, device_id=%s)", safe_name, size, device_id or "unspecified")
+    logger.info("Model uploaded: %s (%d bytes)", name, size)
 
     # Hot-reload: every device whose models are already in memory re-checks
     # disk for this file right now, so "upload -> better model active" works
@@ -481,19 +510,18 @@ async def upload_model(
             }
         except Exception as exc:
             logger.warning("Post-upload reload failed for %s: %s", did, exc)
-            reload_results[did] = {"error": str(exc)}
+            reload_results[did] = {"error": "reload failed; see the server log"}
 
     return {
-        "saved": safe_name,
-        "path": dest_path,
+        "saved": name,
         "size_bytes": size,
         "reloaded": reload_results,
     }
 
 
-@app.post("/archive/{device_id}")
+@app.post("/archive/{device_id}", dependencies=ADMIN_ONLY)
 def archive(
-    device_id: str,
+    device_id: KnownDevice,
     date: Optional[str] = Query(
         default=None, description="YYYY-MM-DD; defaults to yesterday"
     ),
@@ -501,13 +529,13 @@ def archive(
     """Aggregate one day into daily_summaries on demand."""
     result = sched.run_daily_archive(device_id, target_date=date)
     if result.get("status") == "error":
-        raise HTTPException(status_code=500, detail=result.get("message"))
+        raise HTTPException(status_code=500, detail="Archive failed; see the server log")
     return result
 
 
 @app.get("/summaries/{device_id}")
 def summaries(
-    device_id: str, limit: int = Query(default=30, ge=1, le=365)
+    device_id: KnownDevice, limit: int = Query(default=30, ge=1, le=365)
 ) -> Dict[str, Any]:
     rows = db.get_daily_summaries(device_id, limit=limit)
     return {"device_id": device_id, "count": len(rows), "summaries": rows}
@@ -517,7 +545,7 @@ def summaries(
 # models
 # ---------------------------------------------------------------------------
 @app.get("/models/{device_id}/status")
-def models_status(device_id: str) -> Dict[str, Any]:
+def models_status(device_id: KnownDevice) -> Dict[str, Any]:
     bundle = sched.get_models(device_id)
     anomaly = bundle.anomaly.status()
     forecast = bundle.forecast.status()
@@ -543,7 +571,7 @@ def models_status(device_id: str) -> Dict[str, Any]:
 
 
 @app.get("/health/{device_id}")
-def health_status(device_id: str) -> Dict[str, Any]:
+def health_status(device_id: KnownDevice) -> Dict[str, Any]:
     """Motor health score, trend and RUL projection."""
     bundle = sched.get_models(device_id)
     if bundle.health.history_points(device_id) == 0:
@@ -552,10 +580,13 @@ def health_status(device_id: str) -> Dict[str, Any]:
 
 
 @app.get("/forecast/{device_id}")
-def forecast_now(device_id: str) -> Dict[str, Any]:
+def forecast_now(device_id: KnownDevice) -> Dict[str, Any]:
     """Live 24-hour forecast (does not wait for the 30-minute job)."""
     bundle = sched.get_models(device_id)
     if not bundle.forecast.is_trained():
         sched.train_forecast(device_id)
     recent = list(reversed(db.get_latest_readings(device_id, limit=288)))
-    return bundle.forecast.predict_24h(recent)
+    result = bundle.forecast.predict_24h(recent)
+    if result.get("status") == "error":  # the reason is already in the log
+        raise HTTPException(status_code=503, detail="Forecast is unavailable")
+    return result

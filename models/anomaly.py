@@ -35,6 +35,8 @@ except Exception:  # pragma: no cover
 from sklearn.ensemble import IsolationForest
 from sklearn.preprocessing import StandardScaler
 
+from models.scaler import scaler_from_dict
+
 MODEL_DIR = os.environ.get("MODEL_DIR", os.path.join(os.path.dirname(__file__), "trained"))
 
 MIN_TRAIN_ROWS = 30
@@ -330,25 +332,15 @@ class AnomalyDetector:
     def _load_torch_autoencoder(self) -> bool:
         """Load a locally-trained PyTorch autoencoder, if one has been uploaded.
 
-        Looks for exactly the three files train_powersense_pytorch.py
-        produces: anomaly_{device_id}.pt, anomaly_scaler.pkl (shared across
-        devices, not device-suffixed -- matches the training script), and
-        anomaly_threshold_{device_id}.pkl. All three must be present; a .pt
-        without its scaler can't be scored correctly, so it's refused rather
+        anomaly_{device_id}.pt holds the weights, threshold and scaler. A .pt
+        without any scaler can't be scored correctly, so it's refused rather
         than silently scoring on unscaled inputs.
         """
         if not TORCH_AVAILABLE or not os.path.exists(self.torch_path):
             return False
-        if not os.path.exists(self.torch_scaler_path):
-            logger.warning(
-                "Found %s but anomaly_scaler.pkl is missing -- cannot use the "
-                "PyTorch autoencoder without its scaler.",
-                os.path.basename(self.torch_path),
-            )
-            return False
-
         try:  # pragma: no cover - requires torch + a trained .pt
-            bundle = torch.load(self.torch_path, map_location="cpu")
+            # weights_only: refuse a file that tries to run code when loaded.
+            bundle = torch.load(self.torch_path, map_location="cpu", weights_only=True)
             state = bundle.get("state_dict", bundle) if isinstance(bundle, dict) else bundle
             features = list(bundle.get("features") or self.FEATURES) if isinstance(bundle, dict) else list(self.FEATURES)
             input_dim = int(bundle.get("input_dim", len(features))) if isinstance(bundle, dict) else len(features)
@@ -357,12 +349,21 @@ class AnomalyDetector:
             net.load_state_dict(state)
             net.eval()
 
-            scaler = _load(self.torch_scaler_path)
-
-            if os.path.exists(self.torch_threshold_path):
-                threshold = _f(_load(self.torch_threshold_path))
+            # New bundles carry their scaler. Older ones need the local .pkl.
+            if bundle.get("scaler"):
+                scaler = scaler_from_dict(bundle["scaler"])
+            elif os.path.exists(self.torch_scaler_path):
+                scaler = _load(self.torch_scaler_path)
             else:
-                threshold = _f(bundle.get("threshold")) if isinstance(bundle, dict) else 0.0
+                logger.warning(
+                    "%s has no scaler inside and anomaly_scaler.pkl is missing -- "
+                    "retrain to use it.", os.path.basename(self.torch_path),
+                )
+                return False
+
+            threshold = _f(bundle.get("threshold"))
+            if threshold <= 0.0 and os.path.exists(self.torch_threshold_path):
+                threshold = _f(_load(self.torch_threshold_path))
 
             if threshold <= 0.0:
                 logger.warning(

@@ -140,6 +140,21 @@ def is_dropout(row: Dict[str, Any]) -> bool:
     return "voltage" in row and _f(row["voltage"]) <= 0.0
 
 
+def running_rows(history: Optional[List[Dict[str, Any]]], rated_current: float) -> List[Dict[str, Any]]:
+    """Rows measured while the machine was drawing current.
+
+    Behaviour such as stability is judged on these alone. Off rows would mix in
+    zeros and the power factor of 1.0 the PZEM reports when no current flows.
+    """
+    off_below = rated_current * OFF_CURRENT_PCT_OF_RATED / 100.0
+    return [
+        r for r in history or []
+        if isinstance(r, dict)
+        and not is_dropout(r)
+        and (r.get("current") is None or _f(r["current"]) >= off_below)
+    ]
+
+
 def classify_voltage_status(deviation_pct: float) -> str:
     """Supply voltage band relative to nominal."""
     dev = abs(deviation_pct)
@@ -194,7 +209,7 @@ def _history_power_series(history: Optional[List[Dict[str, Any]]]) -> List[float
         return []
     series: List[float] = []
     for row in history:
-        if not isinstance(row, dict) or is_dropout(row):
+        if not isinstance(row, dict):
             continue
         value = row.get("active_power")
         if value is None:
@@ -209,7 +224,7 @@ def _history_series(history: Optional[List[Dict[str, Any]]], key: str, window: i
         return []
     series: List[float] = []
     for row in history:
-        if not isinstance(row, dict) or is_dropout(row):
+        if not isinstance(row, dict):
             continue
         value = row.get(key)
         if value is None:
@@ -218,25 +233,32 @@ def _history_series(history: Optional[List[Dict[str, Any]]], key: str, window: i
     return series[-window:]
 
 
+def variation(series: List[float]) -> float:
+    """Sample-to-sample fluctuation as a fraction of the mean (0.0 = steady).
+
+    Built on the median jump between neighbours, not the plain standard
+    deviation. Switching a machine on or changing its speed is a single jump and
+    leaves the median alone; a load that keeps fluctuating moves it. For random
+    noise the result equals the usual coefficient of variation.
+    """
+    if len(series) < 4:
+        return 0.0
+    mean = sum(series) / len(series)
+    if mean <= 0:
+        return 0.0
+    jumps = [abs(b - a) for a, b in zip(series, series[1:])]
+    # 1.4826 turns a median into a standard deviation; a difference of two
+    # samples varies sqrt(2) times as much as one sample.
+    return 1.4826 * statistics.median(jumps) / math.sqrt(2.0) / mean
+
+
 def compute_power_stability_index(history: Optional[List[Dict[str, Any]]]) -> float:
     """1.0 = rock steady load, 0.0 = wildly fluctuating.
 
-    Defined as 1 - coefficient of variation over the last 20 power readings.
     Returns 1.0 when there is no usable history, so a cold start never looks
     like a fault.
     """
-    series = _history_power_series(history)
-    if len(series) < 2:
-        return 1.0
-
-    mean = sum(series) / len(series)
-    if mean <= 0:
-        return 1.0
-    try:
-        std = statistics.pstdev(series)
-    except statistics.StatisticsError:
-        return 1.0
-    return _clamp(1.0 - (std / mean), 0.0, 1.0)
+    return _clamp(1.0 - variation(_history_power_series(history)), 0.0, 1.0)
 
 
 def compute_motor_health_score(
@@ -443,7 +465,8 @@ def calculate_derived_values(
     energy_intensity = active_power / 1000.0
 
     # --- COMPOSITE ---------------------------------------------------------
-    power_stability_index = compute_power_stability_index(history)
+    running = running_rows(history, rated_current)
+    power_stability_index = compute_power_stability_index(running)
     health = compute_motor_health_score(
         power_factor=power_factor,
         thermal_stress_index=thermal_stress_index,
@@ -456,21 +479,10 @@ def calculate_derived_values(
     specific_energy = active_power / 1000.0
 
     # --- internal statistics for the fault classifier ----------------------
-    power_series = _history_power_series(history)
-    current_series = _history_series(history, "current", STABILITY_WINDOW)
-    pf_series = _history_series(history, "power_factor", STABILITY_WINDOW)
-    voltage_series = _history_series(history, "voltage", STABILITY_WINDOW)
-
-    def _cv(series: List[float]) -> float:
-        if len(series) < 2:
-            return 0.0
-        mean = sum(series) / len(series)
-        if mean <= 0:
-            return 0.0
-        try:
-            return statistics.pstdev(series) / mean
-        except statistics.StatisticsError:
-            return 0.0
+    power_series = _history_power_series(running)
+    current_series = _history_series(running, "current", STABILITY_WINDOW)
+    pf_series = _history_series(running, "power_factor", STABILITY_WINDOW)
+    voltage_series = _history_series(running, "voltage", STABILITY_WINDOW)
 
     dropout_streak = 0
     for row in reversed(history or [reading]):
@@ -545,9 +557,9 @@ def calculate_derived_values(
         "_history_len": len(power_series),
         "_dropout_streak": dropout_streak,
         "_power_mean": _round(power_mean, 3),
-        "_power_cv": _round(_cv(power_series), 4),
-        "_current_cv": _round(_cv(current_series), 4),
-        "_voltage_cv": _round(_cv(voltage_series), 4),
+        "_power_cv": _round(variation(power_series), 4),
+        "_current_cv": _round(variation(current_series), 4),
+        "_voltage_cv": _round(variation(voltage_series), 4),
         "_pf_recent_avg": _round(pf_recent_avg, 4),
         "_config": config.as_dict(),
     }

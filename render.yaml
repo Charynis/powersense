@@ -14,6 +14,10 @@ services:
         value: 3.11.9
       - key: DEVICE_ID
         value: table_fan
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_KEY

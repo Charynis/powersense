@@ -31,6 +31,8 @@ except Exception:  # pragma: no cover
 
 from sklearn.linear_model import LinearRegression
 
+from models.scaler import scaler_from_dict
+
 # Torch is optional; only used when a pre-trained .pt file is present (see
 # models/anomaly.py for the same pattern -- kept consistent across both).
 try:  # pragma: no cover - torch is not installed on the free tier
@@ -726,22 +728,27 @@ class EnergyForecaster:
     def _load_bilstm(self) -> bool:
         """Load a locally-trained BiLSTM, if one has been uploaded.
 
-        Looks for exactly the files train_powersense_pytorch.py produces:
-        forecast_{device_id}.pt and forecast_scaler.pkl (both required; a
-        .pt without its scaler can't be fed correctly-scaled input, so it's
-        refused rather than guessing).
+        forecast_{device_id}.pt holds the weights and scaler. A .pt without any
+        scaler can't be fed correctly-scaled input, so it's refused rather than
+        guessing.
         """
         if not TORCH_AVAILABLE or not os.path.exists(self.bilstm_path):
             return False
-        if not os.path.exists(self.bilstm_scaler_path):
-            logger.warning(
-                "Found %s but forecast_scaler.pkl is missing -- cannot use the "
-                "BiLSTM without its scaler.", os.path.basename(self.bilstm_path),
-            )
-            return False
-
         try:  # pragma: no cover - requires torch + a trained .pt
-            bundle = torch.load(self.bilstm_path, map_location="cpu")
+            # weights_only: refuse a file that tries to run code when loaded.
+            bundle = torch.load(self.bilstm_path, map_location="cpu", weights_only=True)
+            # New bundles carry their scaler. Older ones need the local .pkl.
+            if bundle.get("scaler"):
+                scaler = scaler_from_dict(bundle["scaler"])
+            elif os.path.exists(self.bilstm_scaler_path):
+                scaler = _load(self.bilstm_scaler_path)
+            else:
+                logger.warning(
+                    "%s has no scaler inside and forecast_scaler.pkl is missing -- "
+                    "retrain to use it.", os.path.basename(self.bilstm_path),
+                )
+                return False
+
             net = _BiLSTMForecaster(
                 input_size=int(bundle.get("input_size", 3)),
                 hidden_size=int(bundle.get("hidden_size", 64)),
@@ -753,7 +760,7 @@ class EnergyForecaster:
 
             self.bilstm = net
             self.bilstm_window = int(bundle.get("window", 48))
-            self.bilstm_scaler = _load(self.bilstm_scaler_path)
+            self.bilstm_scaler = scaler
             self.bilstm_profile = {
                 int(h): [float(v) for v in vals]
                 for h, vals in (bundle.get("hourly_profile") or {}).items()

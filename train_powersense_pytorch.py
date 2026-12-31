@@ -57,6 +57,7 @@ from sklearn.preprocessing import StandardScaler
 from supabase import create_client
 from torch.utils.data import DataLoader, TensorDataset
 
+from models.scaler import scaler_to_dict
 import engine  # repo-root module -- calculate_derived_values(), DEFAULT_CONFIG
 
 load_dotenv()
@@ -525,6 +526,7 @@ def train_autoencoder(device_id: str, matrix: np.ndarray, scaler: StandardScaler
             "features": ANOMALY_FEATURES,
             "input_dim": matrix.shape[1],
             "threshold": threshold,
+            "scaler": scaler_to_dict(scaler),
             "last_trained": last_trained,
         },
         os.path.join(MODEL_DIR, f"anomaly_{device_id}.pt"),
@@ -544,7 +546,7 @@ def hourly_profile(hourly: pd.DataFrame) -> Dict[int, List[float]]:
 
 
 def train_forecaster(
-    device_id: str, X: np.ndarray, y: np.ndarray, profile: Optional[Dict[int, List[float]]] = None
+    device_id: str, X: np.ndarray, y: np.ndarray, scaler: StandardScaler, profile: Optional[Dict[int, List[float]]] = None
 ) -> None:
     if len(X) < 10:
         logger.warning("Skipping forecaster for %s: only %d windows", device_id, len(X))
@@ -585,6 +587,7 @@ def train_forecaster(
             "output_size": FORECAST_HORIZON,
             "window": FORECAST_WINDOW,
             "hourly_profile": profile or {},
+            "scaler": scaler_to_dict(scaler),
             "last_trained": last_trained,
         },
         os.path.join(MODEL_DIR, f"forecast_{device_id}.pt"),
@@ -651,7 +654,7 @@ def main() -> None:
             )
             continue
         X, y = build_forecast_windows(hourly, forecast_scaler)
-        train_forecaster(device_id, X, y, hourly_profile(hourly))
+        train_forecaster(device_id, X, y, forecast_scaler, hourly_profile(hourly))
 
     logger.info("Training complete. Artifacts written to %s", MODEL_DIR)
 

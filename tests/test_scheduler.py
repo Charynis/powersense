@@ -1,10 +1,12 @@
 """Jobs: alert closing (B2) and what feeds the health trend (A8)."""
 
+from datetime import datetime, timezone
+
 import pytest
 
 import scheduler as s
 
-GOOD = {"device_id": "d", "created_at": "2026-01-01T00:00:00+00:00", "voltage": 230, "current": 0.034,
+GOOD = {"device_id": "d", "created_at": datetime.now(timezone.utc).isoformat(), "voltage": 230, "current": 0.034,
         "active_power": 4.7, "active_energy": 1, "frequency": 50, "power_factor": 0.60}
 DEAD = {**GOOD, **dict.fromkeys(("voltage", "current", "active_power", "frequency", "power_factor"), 0)}
 
@@ -49,4 +51,4 @@ def test_engine_trend_ignores_repeats_and_dropouts(db):
     s.run_engine_job("d")
     history = s.get_models("d").health.get_history("d")
     assert len(history) == 1
-    assert history[0]["timestamp"].startswith("2026-01-01T00")
+    assert history[0]["timestamp"] == GOOD["created_at"]

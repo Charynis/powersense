@@ -3,6 +3,7 @@ PowerSense Pro -- APScheduler orchestration.
 
 Job cadence
 -----------
+  every 1 min  run_device_watch    alert when the device stops sending
   every 30 s   run_engine_job      derived values from the newest reading
   every 5 min  run_anomaly_job     IsolationForest scoring
                run_fault_job       rule-based classification + alerting
@@ -45,10 +46,15 @@ DL_ONLY = os.environ.get("DL_ONLY", "false").lower() in ("true", "1", "yes")
 DL_BACKENDS = ("autoencoder", "bilstm")
 
 ENGINE_INTERVAL_SECONDS = 30
+WATCH_INTERVAL_SECONDS = 60
+# The device posts every 30 s, so this is ten missed readings in a row.
+DEVICE_OFFLINE_SECONDS = float(os.environ.get("DEVICE_OFFLINE_SECONDS", "300"))
 ANOMALY_INTERVAL_MINUTES = 5
 FORECAST_INTERVAL_MINUTES = 30
 HEALTH_INTERVAL_HOURS = 6
 DAILY_HOUR = 1
+
+OFFLINE_CODE = "DEVICE_OFFLINE"
 
 # History windows
 ENGINE_HISTORY = 25        # readings used for the stability index
@@ -118,6 +124,52 @@ def registry_devices() -> List[str]:
 # ---------------------------------------------------------------------------
 # jobs
 # ---------------------------------------------------------------------------
+def device_status(device_id: str = DEVICE_ID) -> Dict[str, Any]:
+    """Whether readings are arriving. `online` is None when that is unknown."""
+    row = db.get_latest_reading(device_id)
+    if not row:
+        return {"device_id": device_id, "online": None, "last_reading_at": None, "age_seconds": None}
+    age = _age_seconds(row)
+    return {
+        "device_id": device_id,
+        "online": age <= DEVICE_OFFLINE_SECONDS,
+        "last_reading_at": row["created_at"],
+        "age_seconds": round(age),
+    }
+
+
+def _age_seconds(row: Dict[str, Any]) -> float:
+    stamp = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+    return (datetime.now(timezone.utc) - stamp).total_seconds()
+
+
+def run_device_watch(device_id: str = DEVICE_ID) -> Dict[str, Any]:
+    """Raise one alert when the device goes silent; close it when it returns."""
+    try:
+        status = device_status(device_id)
+        if status["online"] is None:
+            return {"status": "no_data", **status}
+        if status["online"]:
+            if db.open_alert_exists(device_id, OFFLINE_CODE):
+                db.resolve_alerts_by_code(device_id, OFFLINE_CODE)
+                logger.info("watch: %s is sending again", device_id)
+        else:
+            alert = alerts_mod.raise_alert(
+                device_id,
+                OFFLINE_CODE,
+                "high",
+                f"No readings since {status['last_reading_at'][:16].replace('T', ' ')} UTC. "
+                "The machine is not being monitored.",
+                "Check the power and Wi-Fi of the monitoring device.",
+            )
+            if alert["logged"]:
+                logger.warning("watch: %s went silent", device_id)
+        return {"status": "ok", **status}
+    except Exception as exc:
+        logger.exception("device watch failed for %s: %s", device_id, exc)
+        return {"status": "error", "device_id": device_id, "message": str(exc)}
+
+
 def run_engine_job(device_id: str = DEVICE_ID) -> Dict[str, Any]:
     """Fetch the newest reading, compute derived values, store the row."""
     bundle = get_models(device_id)
@@ -169,6 +221,9 @@ def run_anomaly_job(device_id: str = DEVICE_ID) -> Dict[str, Any]:
     """Score the latest operating point for anomalousness."""
     bundle = get_models(device_id)
     try:
+        if device_status(device_id)["online"] is False:
+            return {"status": "stale", "device_id": device_id}
+
         if not bundle.anomaly.is_trained():
             trained = train_anomaly(device_id)
             if not bundle.anomaly.is_trained():
@@ -218,6 +273,8 @@ def run_fault_job(device_id: str = DEVICE_ID) -> Dict[str, Any]:
 
         ordered = list(reversed(readings))
         latest_reading = ordered[-1]
+        if _age_seconds(latest_reading) > DEVICE_OFFLINE_SECONDS:
+            return {"status": "stale", "device_id": device_id}
         # Recompute derived values so the internal "_" statistics the fault
         # rules need (CVs, PF average) are present -- the DB row drops them.
         derived = calculate_derived_values(
@@ -277,6 +334,9 @@ def run_forecast_job(device_id: str = DEVICE_ID) -> Dict[str, Any]:
     """Produce and store the 24 h energy forecast."""
     bundle = get_models(device_id)
     try:
+        if device_status(device_id)["online"] is False:
+            return {"status": "stale", "device_id": device_id}
+
         # A loaded BiLSTM needs a real 48-hour window, not the last few
         # minutes: derived_values (written every 30s by run_engine_job) is
         # used instead of raw 5s-cadence energy_readings so 48+ hours fits
@@ -627,10 +687,9 @@ def start_scheduler(device_id: str = DEVICE_ID):
     if DL_ONLY:
         return _start_dl_only(scheduler, device_id, IntervalTrigger)
 
-    try:
-        run_engine_job(device_id)
-    except Exception as exc:
-        logger.error("startup engine run failed: %s", exc)
+    # Both catch their own errors.
+    run_engine_job(device_id)
+    run_device_watch(device_id)
 
     scheduler.add_job(
         run_engine_job,
@@ -638,6 +697,14 @@ def start_scheduler(device_id: str = DEVICE_ID):
         args=[device_id],
         id="engine",
         name="Derived values engine (30s)",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        run_device_watch,
+        IntervalTrigger(seconds=WATCH_INTERVAL_SECONDS),
+        args=[device_id],
+        id="device_watch",
+        name="Device offline watch (1min)",
         replace_existing=True,
     )
     scheduler.add_job(

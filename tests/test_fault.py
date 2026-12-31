@@ -77,3 +77,36 @@ def test_classifier_works_without_config():
 def test_dropouts_in_history_do_not_look_like_bearing_wear():
     history = [fan(), ZEROS, fan(), fan(), ZEROS, fan()] * 3
     assert run(fan(), FAN, history)[0]["fault_type"] == "NORMAL"
+
+
+# --- B11: switching the machine is not a mechanical fault -------------------
+OFF, SLOW, FAST = fan(current=0, active_power=0, power_factor=0), fan(), fan(current=0.035, active_power=4.7, power_factor=0.59)
+
+
+@pytest.mark.parametrize("history", [
+    [OFF] * 10 + [FAST] * 10, [SLOW] * 10 + [FAST] * 10, [FAST] * 17 + [SLOW] * 3,
+    [OFF] * 6 + [SLOW] * 7 + [FAST] * 7, [OFF, FAST],
+])
+def test_switching_on_or_changing_speed_is_normal(history):
+    fault, derived = run(history[-1], FAN, history)
+    assert fault["fault_type"] == "NORMAL"
+    assert "UNSTABLE_LOAD" not in derived["alert_flags"]
+
+
+@pytest.mark.parametrize("swing", [(1000, 1900), (900, 1500, 2000, 1200)])
+def test_sustained_fluctuation_is_still_caught(swing):
+    history = [motor(active_power=swing[i % len(swing)]) for i in range(20)]
+    fault, _ = run(history[-1], MOTOR, history)
+    assert "BEARING_WEAR" in {f["fault_type"] for f in fault["all_faults"]}
+
+
+def test_starting_up_is_not_winding_damage():
+    """The PZEM reports a power factor of 1.0 while no current flows."""
+    idle = fan(current=0, active_power=1.6, power_factor=1.0)
+    history = [idle] * 15 + [fan()] * 5
+    assert run(fan(), FAN, history)[0]["fault_type"] == "NORMAL"
+
+
+def test_sudden_pf_collapse_while_running_is_caught():
+    history = [motor(power_factor=0.90)] * 19 + [motor(power_factor=0.72)]
+    assert run(history[-1], MOTOR, history)[0]["fault_type"] == "WINDING_DEGRADATION"

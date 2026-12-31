@@ -6,9 +6,9 @@ return a "skipped" result instead of raising, and the alert is still written to
 the `alerts` table so the dashboard shows it. Nothing here is allowed to take
 the pipeline down.
 
-De-duplication is two-layered:
-  1. an in-process cooldown cache (fast, survives the 30 s job cadence)
-  2. a DB check for a recent alert with the same code (survives restarts)
+One problem is one open row in `alerts` and one message, however long it lasts.
+A problem that clears and returns within the cooldown gets a new row but no
+second message.
 """
 
 import logging
@@ -57,6 +57,8 @@ SEVERITY_EMOJI = {
 
 # (device_id, code) -> epoch seconds of the last send
 _last_sent: Dict[str, float] = {}
+# "device_id|code" whose last message failed to go out
+_failed_sends: set = set()
 
 
 def _f(value: Any, default: float = 0.0) -> float:
@@ -84,8 +86,6 @@ def channel_status() -> Dict[str, Any]:
     return {
         "whatsapp_configured": whatsapp_configured(),
         "email_configured": email_configured(),
-        "whatsapp_to": ALERT_WHATSAPP_TO or None,
-        "email_to": ALERT_EMAIL_TO or None,
         "cooldown_seconds": ALERT_COOLDOWN_SECONDS,
     }
 
@@ -94,6 +94,7 @@ def reset_cooldowns(device_id: Optional[str] = None) -> None:
     """Clear the in-process cooldown cache (manual re-trigger, tests)."""
     if device_id is None:
         _last_sent.clear()
+        _failed_sends.clear()
         return
     for key in [k for k in _last_sent if k.startswith(f"{device_id}|")]:
         _last_sent.pop(key, None)
@@ -307,6 +308,50 @@ def send_email_daily_report(
 # ---------------------------------------------------------------------------
 # orchestration
 # ---------------------------------------------------------------------------
+def raise_alert(
+    device_id: str, code: str, severity: str, message: str, action: str
+) -> Dict[str, Any]:
+    """Make sure this problem has an open alert, and notify once if it is severe."""
+    key = f"{device_id}|{code}"
+    result: Dict[str, Any] = {
+        "logged": False,
+        "deduplicated": False,
+        "message": message,
+        "whatsapp": {"sent": False, "reason": "not_attempted"},
+    }
+
+    if db.open_alert_exists(device_id, code):
+        result["deduplicated"] = True
+        result["reason"] = "already_open"
+        if key not in _failed_sends:
+            return result
+    else:
+        # Checked before the insert, which would itself count as recent.
+        notified_recently = _in_cooldown(device_id, code) or db.recent_alert_exists(
+            device_id, code, within_minutes=int(ALERT_COOLDOWN_SECONDS // 60) or 1
+        )
+        result["logged"] = db.insert_alert(
+            device_id=device_id, level=severity, code=code, message=message, action=action
+        )
+        if notified_recently:
+            result["whatsapp"]["reason"] = "notified_recently"
+            return result
+
+    if severity not in WHATSAPP_SEVERITIES:
+        result["whatsapp"]["reason"] = f"severity '{severity}' below WhatsApp threshold"
+        return result
+
+    result["whatsapp"] = send_whatsapp_alert(
+        device_id=device_id, fault_type=code, severity=severity, message=message, action=action
+    )
+    if result["whatsapp"].get("error"):
+        _failed_sends.add(key)      # try again on the next check
+    else:
+        _failed_sends.discard(key)
+        _mark_sent(device_id, code)
+    return result
+
+
 def check_and_send_alerts(
     device_id: str,
     derived_values: Dict[str, Any],
@@ -342,20 +387,6 @@ def check_and_send_alerts(
         result["reason"] = "no_fault"
         return result
 
-    # --- de-duplication ---------------------------------------------------
-    if _in_cooldown(device_id, fault_type):
-        result["deduplicated"] = True
-        result["reason"] = "in_cooldown"
-        return result
-
-    if db.recent_alert_exists(
-        device_id, fault_type, within_minutes=int(ALERT_COOLDOWN_SECONDS // 60) or 1
-    ):
-        _mark_sent(device_id, fault_type)
-        result["deduplicated"] = True
-        result["reason"] = "recent_db_alert"
-        return result
-
     # --- build the message ------------------------------------------------
     headline = evidence[0] if evidence else f"{fault_type} detected."
     context = (
@@ -367,30 +398,5 @@ def check_and_send_alerts(
     )
     message = f"{headline} ({context})"
 
-    # --- log to Supabase ---------------------------------------------------
-    result["logged"] = db.insert_alert(
-        device_id=device_id,
-        level=severity,
-        code=fault_type,
-        message=message,
-        action=action,
-    )
-    result["message"] = message
-
-    # --- notify ------------------------------------------------------------
-    if severity in WHATSAPP_SEVERITIES:
-        result["whatsapp"] = send_whatsapp_alert(
-            device_id=device_id,
-            fault_type=fault_type,
-            severity=severity,
-            message=message,
-            action=action,
-        )
-    else:
-        result["whatsapp"] = {
-            "sent": False,
-            "reason": f"severity '{severity}' below WhatsApp threshold",
-        }
-
-    _mark_sent(device_id, fault_type)
+    result.update(raise_alert(device_id, fault_type, severity, message, action))
     return result
